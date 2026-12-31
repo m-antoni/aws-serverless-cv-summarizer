@@ -2,6 +2,9 @@
   "name": "aws-serverless-cv-summarizer",
   "version": "1.0.0",
   "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
   "description": "Serverless CV summarization engine automating resume extraction with event-driven AWS architecture, SQS messaging, AI, and secure, scalable storage.",
   "main": "index.js",
   "dependencies": {

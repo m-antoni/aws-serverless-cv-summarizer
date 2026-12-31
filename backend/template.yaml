@@ -50,7 +50,7 @@ Globals:
   # every function in the stack.
   # =================================================================
   Function:
-    Runtime: nodejs22.x
+    Runtime: nodejs24.x
     Timeout: 15
     Architectures:
       - arm64
@@ -83,9 +83,9 @@ Resources:
       LayerName: cv-summarizer-dependencies
       ContentUri: layers/shared-dependency/nodejs/
       CompatibleRuntimes:
-        - nodejs22.x
+        - nodejs24.x
     Metadata:
-      BuildMethod: nodejs22.x
+      BuildMethod: nodejs24.x
 
   # =================================================================
   # Authorizer & Presigned URL Gateway

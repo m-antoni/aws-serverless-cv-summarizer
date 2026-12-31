@@ -178,7 +178,7 @@ This runs the React UI on `http://localhost:5173` while using your real backend 
 
 **Prerequisites:**
 
-- Node.js `20.19+` or `22.12+` (Vite 7 requirement) and npm installed (`nodejs22.x` is used in `template.yaml`).
+- Node.js `20.19+` or `22.12+` (Vite 7 requirement — Node 24+ also works) and npm installed (`nodejs24.x` is used in `template.yaml` for the backend).
 - Backend deployed to your AWS account via SAM (see [Deployment](#deployment) below).
 - AWS Console/CLI access to that account to retrieve the API URL, auth secret, and configure CORS.
 
@@ -389,7 +389,7 @@ Deploy backend changes straight to AWS from your machine without pushing to GitH
 
 - **AWS CLI** installed and configured (`aws configure`) with an IAM identity allowed to deploy CloudFormation, Lambda, API Gateway, IAM passes for the function roles, and S3.
 - **AWS SAM CLI** installed (`brew install aws-sam-cli` on macOS, `winget install Amazon.SAM-CLI` on Windows, or [official install guide](https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/install-sam-cli.html)). Restart your terminal after installing and verify with `sam --version`.
-- **Node.js 22.x** recommended (`template.yaml` uses `nodejs22.x` runtime and `BuildMethod: nodejs22.x` for the layer). Docker is **not** required for a standard `sam build` here (dependencies are pure JS), but is required if you pass `--use-container` or use `sam local`.
+- **Node.js 24.x** recommended (`template.yaml` uses `nodejs24.x` runtime and `BuildMethod: nodejs24.x` for the layer). Docker is **not** required for a standard `sam build` here (dependencies are pure JS), but is required if you pass `--use-container` or use `sam local`.
 - **An S3 staging bucket** in the same region to hold deployment artifacts (e.g. your existing SAM staging bucket).
 - **Pre-existing AWS resources** referenced by `template.yaml` (it does not create these):
   - 7 IAM execution roles (one per Lambda function)
@@ -483,7 +483,7 @@ The backend is deployed via **GitHub Actions** (Method 1 in [Deployment](#deploy
 
 On each qualifying push to `release/dev` (or manual `workflow_dispatch`), the pipeline:
 
-1. Checks out the code and installs Node.js 20.x + the AWS SAM CLI
+1. Checks out the code and installs Node.js 24.x + the AWS SAM CLI
 2. Authenticates to AWS using credentials stored as GitHub secrets
 3. Validates the SAM template (`sam validate`)
 4. Builds all Lambda functions and the shared layer (`sam build`)
