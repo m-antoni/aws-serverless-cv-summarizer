@@ -154,6 +154,189 @@ A consumer Lambda processes queued tasks to execute summarization via [AI Groq L
 - `cv-summarizer-archive-job-records` - Moves finished job metadata from the active DynamoDB table to long-term storage or an archive table.
 - `cv-summarizer-cleanup-job-records` - Scheduled to run every midnight, this process deletes files from S3 and removes records from DynamoDB to manage storage costs, and sends a summary email via the Resend Email API.
 
+### Running Locally (Local Development)
+
+**Can this repo run 100% locally/offline?** Not out of the box.
+
+- **Frontend** runs fully locally with Vite.
+- **Backend** is tightly coupled to AWS and external cloud services:
+  - Every Lambda loads secrets from **AWS Secrets Manager** (secret `cv-summarizer/api-keys` in hardcoded region `ap-southeast-1`) at module startup — it does **not** read `backend/.env`. `backend/.env.example` is for reference only.
+  - Handlers import shared utilities from `/opt/nodejs/utils/...` (the Lambda Layer mount path), so they only run directly inside a Lambda-compatible Linux environment/container.
+  - Functions call real AWS services (S3, SQS, DynamoDB, Textract, SNS, and other Lambdas) and third-party APIs (Groq, Upstash Redis, SMTP, Resend). There is no LocalStack or mock adapter configured.
+  - `template.yaml` expects **pre-existing** IAM roles, S3 bucket, and SQS FIFO queue, and does not create the DynamoDB tables or the Secrets Manager secret.
+
+Because of this, the practical ways to develop locally are:
+
+1. **Run the frontend locally against your deployed AWS backend (recommended — fastest and easiest).**
+2. **Run individual Lambdas locally via AWS SAM Local (`sam local`)** — executes Lambda code in local Docker containers while still calling real AWS resources.
+
+---
+
+#### Option 1 — Run Frontend Locally Against Deployed AWS Backend (Recommended)
+
+This runs the React UI on `http://localhost:5173` while using your real backend in AWS.
+
+**Prerequisites:**
+
+- Node.js `20.19+` or `22.12+` (Vite 7 requirement) and npm installed (`nodejs22.x` is used in `template.yaml`).
+- Backend deployed to your AWS account via SAM (see [Deployment](#deployment) below).
+- AWS Console/CLI access to that account to retrieve the API URL, auth secret, and configure CORS.
+
+##### Step 1 — Get the real API Gateway Invoke URL
+
+Find your deployed API's URL from one of these places (make sure your AWS Console region is **`ap-southeast-1`**):
+
+- **CloudFormation (easiest):** CloudFormation → Stacks → `aws-serverless-cv-summarizer` → **Outputs** tab → copy **`ApiGatewayEndpoint`** (then remove its trailing `/`).
+- **API Gateway Console:** API Gateway → `aws-serverless-cv-summarizer` → **Stages** → click **`Prod`** → copy **Invoke URL**.
+- **AWS CLI:**
+  ```bash
+  aws cloudformation describe-stacks --stack-name aws-serverless-cv-summarizer --region ap-southeast-1 --query "Stacks[0].Outputs[?OutputKey=='ApiGatewayEndpoint'].OutputValue" --output text
+  ```
+
+> **Important URL rules:**
+> - Use the **current API ID** from your stack. If the API was redeployed/recreated, an old API ID hostname will fail DNS lookup (`net::ERR_NAME_NOT_RESOLVED`).
+> - Stage names are **case-sensitive**: `Prod` works, `/prod` returns `403 Forbidden`. Check your stage name under API Gateway → Stages.
+> - Do **not** include `/authorizer` at the end and do **not** include a trailing slash. The frontend already appends `/authorizer` (`MainCard.tsx`), so `VITE_API_URL` must end right after the stage name (e.g. `.../Prod`).
+
+##### Step 2 — Create `frontend/.env`
+
+```bash
+cd frontend
+cp .env.example .env   # Windows PowerShell: Copy-Item .env.example .env
+```
+
+Edit `frontend/.env`:
+
+```dotenv
+VITE_API_URL="https://<your-api-id>.execute-api.ap-southeast-1.amazonaws.com/Prod"
+VITE_AUTH_KEY="<AUTH_SECRET_ID value from Secrets Manager>"
+```
+
+- `VITE_AUTH_KEY` must match **`AUTH_SECRET_ID`** inside the Secrets Manager secret **`cv-summarizer/api-keys`** (`ap-southeast-1`). Paste the raw key value in quotes — do not include the variable name or `Bearer `.
+
+##### Step 3 — Allow `http://localhost:5173` with CORS (two places required)
+
+Your deployed resources default to only allowing your Vercel domain (`FrontendUrl` CloudFormation parameter). Testing from `http://localhost:5173` requires allowing localhost in **both** API Gateway and S3:
+
+**A. API Gateway CORS (for `/authorizer` requests)**
+
+Browsers send a preflight `OPTIONS` request before `POST`. Preflight is answered by API Gateway itself (not Lambda), so CORS blocks here **never** appear in Lambda CloudWatch logs.
+
+1. Open **API Gateway** (`ap-southeast-1`) → `aws-serverless-cv-summarizer` → **Resources** → **`/authorizer`** → click **`OPTIONS`**.
+2. Under **Integration response** → status **`200`** (or **Edit**), find HTTP response header **`Access-Control-Allow-Origin`**.
+3. Change its mapping value from `'${FrontendUrl}'` / your Vercel domain to **`'*'`** (include the single quotes) or **`'http://localhost:5173'`**, then **Save**.
+   - Note: `Access-Control-Allow-Origin` only accepts **one origin or `*`** — comma-separated lists of origins are rejected by browsers. If you want to keep the Vercel origin and also allow localhost without changing API Gateway, use a local Vite dev proxy (`server.proxy` in `vite.config.ts`) and point `VITE_API_URL` to the proxied path instead.
+4. Click **Deploy API** → select stage **`Prod`** → **Deploy**. *Changes do not take effect until you deploy the stage.*
+
+**B. S3 Bucket CORS (for the direct CV file upload)**
+
+After `/authorizer` returns a presigned URL, the browser uploads the file **directly to S3** with `PUT` and custom `x-amz-meta-*` headers (`MainCard.tsx`).
+
+1. Open **S3** Console → bucket **`cv-summarizer-dev`** (or your `S3BucketName` stack parameter value).
+2. Go to **Permissions** → **Cross-origin resource sharing (CORS)** → **Edit**.
+3. Keep your existing production origin and **add `http://localhost:5173`** to `AllowedOrigins`:
+
+```json
+[
+  {
+    "AllowedHeaders": [
+      "*"
+    ],
+    "AllowedMethods": [
+      "PUT",
+      "POST",
+      "GET"
+    ],
+    "AllowedOrigins": [
+      "https://m-antoni-serverless-cv-summarizer.vercel.app",
+      "http://localhost:5173"
+    ]
+  }
+]
+```
+
+4. Click **Save changes**.
+
+##### Step 4 — Install and run the frontend
+
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+Open `http://localhost:5173` (or the local URL Vite prints) and hard-refresh with **`Ctrl + Shift + R`**.
+
+> **Always restart `npm run dev`** (`Ctrl + C`, then `npm run dev` again) after changing `.env` or `vite.config.ts`. Vite only loads environment variables when the dev server starts.
+
+##### Notes when testing locally against AWS
+
+- **Real side effects:** uploads use your real S3 bucket, DynamoDB tables, SQS queue, Textract, and Groq API, and **send real emails** to the address typed in the form. Use an email address you control.
+- **Rate limit:** `/authorizer` allows **3 requests per 1 minute per IP address** (Upstash sliding window). Exceeding this returns `429 Too many requests`.
+- **Secrets caching in warm Lambdas:** Lambdas cache Secrets Manager values in memory while a container is warm (`utils/secrets.mjs`). After updating secrets in Secrets Manager (e.g. rotating Redis keys), already-warm containers keep using the old values until cold start. To force a reload immediately without deleting existing env vars: **Lambda Console → function → Configuration → Environment variables → Edit → Add environment variable** (e.g. `CACHE_BUST` = `1`, leave existing variables untouched) → **Save**. Otherwise, warm containers recycle after roughly 10–15 minutes of inactivity.
+
+##### Troubleshooting local frontend uploads
+
+| Error / Symptom | Cause | Fix |
+| --- | --- | --- |
+| `net::ERR_NAME_NOT_RESOLVED` or `Failed to fetch` to `*.execute-api...` | `VITE_API_URL` has a deleted/wrong API ID hostname (even if stage path looks right) | Copy the current `Invoke URL` / `ApiGatewayEndpoint` from your stack and replace the **entire** `VITE_API_URL` line |
+| `403 Forbidden` (`{"message":"Forbidden"}`) | Wrong stage name or lowercase `/prod` | Use exact case-sensitive stage name, e.g. `/Prod` |
+| `TypeError: Cannot read properties of undefined (reading 'error')` in `MainCard.tsx` | Secondary error when `fetch` fails (`authAndPresignedURLAPI` returns `undefined`) | Fix the underlying network/CORS error in the request above it; no separate code change needed |
+| CORS error on `OPTIONS .../authorizer` | API Gateway preflight `Access-Control-Allow-Origin` only allows your Vercel domain | Update `OPTIONS` integration response header (Step 3A) **and click Deploy API to `Prod`** |
+| CORS error on `PUT` to `*.s3.*.amazonaws.com` | S3 bucket CORS missing `http://localhost:5173` | Add `http://localhost:5173` to S3 CORS `AllowedOrigins` (Step 3B) |
+| `401 Unauthorized, Invalid or expired token` | `VITE_AUTH_KEY` doesn't match `AUTH_SECRET_ID` | Check `AUTH_SECRET_ID` in secret `cv-summarizer/api-keys` and restart `npm run dev` |
+| `429 Too many requests` | Rate limit exceeded (3 req/min per IP) | Everything is working — wait 1 minute |
+| `500 Something went wrong` | Redis (Upstash) connection failure or stale cached secrets in warm Lambda | Verify `UPSTASH_REDIS_REST_URL` (starts with `https://`) and `UPSTASH_REDIS_REST_TOKEN` in `cv-summarizer/api-keys`, force a cold start (see Notes above), and check CloudWatch Logs `/aws/lambda/cv-summarizer-auth-request-authorizer` |
+
+---
+
+#### Option 2 — Run Backend Lambdas Locally with AWS SAM Local (`sam local`)
+
+`sam local` runs Lambda functions inside local Docker containers (with the shared layer mounted at `/opt/nodejs`), while those containers still call **real AWS services** using your AWS credentials.
+
+**Prerequisites:**
+
+- Docker Desktop installed and **running**.
+- AWS SAM CLI installed ([install guide](https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/install-sam-cli.html); Windows: `winget install Amazon.SAM-CLI`).
+- AWS CLI configured (`aws configure`) with credentials allowed to read secret `cv-summarizer/api-keys` in `ap-southeast-1` and access the stack's S3 bucket, DynamoDB tables, SQS queue, Textract, SNS, and Lambda functions.
+
+**Build the functions and shared layer:**
+
+```bash
+cd backend
+sam build
+```
+
+**Run the HTTP API locally (exposes `/authorizer` only):**
+
+```bash
+sam local start-api --region ap-southeast-1
+```
+
+- Endpoint: `http://localhost:3000/authorizer` (GET and POST).
+- If prompted for missing template parameters (IAM role ARNs, `SqsQueueArn`, `FrontendUrl`), supply them via `--parameter-overrides` or a local `samconfig.toml` (`samconfig.toml` is gitignored and not committed to this repo).
+
+**Invoke non-HTTP Lambdas manually with test events:**
+
+Since only `/authorizer` is wired to API Gateway, trigger the other functions with synthetic events:
+
+```bash
+# S3 intake function (S3 trigger is NOT defined in template.yaml — bucket notification is set up manually in AWS)
+sam local generate-event s3 put --bucket cv-summarizer-dev --key uploads/test-user/sample.pdf > s3-event.json
+sam local invoke S3IntakeServiceFunction --event s3-event.json --region ap-southeast-1
+
+# SQS queue consumer
+sam local generate-event sqs receive-message > sqs-event.json
+sam local invoke S3QueueConsumerFunction --event sqs-event.json --region ap-southeast-1
+```
+
+**Limitations of `sam local` for this project:**
+
+- **Real AWS resources are used:** test runs read/write real S3 objects, DynamoDB items, SQS messages, and publish SNS errors. Prefer a separate dev stack/bucket to avoid touching production data.
+- **Lambda-to-Lambda calls go to AWS, not local:** `auth-request-authorizer` calls `LambdaClient` with the hardcoded name `cv-summarizer-get-s3-presigned-url`. Inside `sam local`, that call invokes the **deployed AWS Lambda**, not a local container. The same applies to other internal `InvokeCommand` calls between Lambdas.
+- **Secrets still come from Secrets Manager:** functions ignore `backend/.env` / `--env-vars` because `utils/secrets.mjs` reads directly from AWS Secrets Manager at startup.
+- **S3 triggers are external:** S3 event notifications live on the S3 bucket in AWS, not in `template.yaml`, so uploading to S3 won't automatically invoke your local container — invoke it manually with `sam local invoke` as shown above.
+
 ### Deployment
 
 The entire backend is deployed as infrastructure-as-code via **AWS SAM CLI**.
