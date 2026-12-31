@@ -339,60 +339,149 @@ sam local invoke S3QueueConsumerFunction --event sqs-event.json --region ap-sout
 
 ### Deployment
 
-The entire backend is deployed as infrastructure-as-code via **AWS SAM CLI**.
+The backend is deployed to AWS as infrastructure-as-code using **AWS SAM** (defined in `backend/template.yaml`). There are **two ways** to deploy backend changes:
+
+- **Method 1 — Deploy via GitHub Actions (CI/CD):** push backend code to the `release/dev` branch (or run the workflow manually).
+- **Method 2 — Deploy locally with AWS SAM CLI:** run `sam build` and `sam deploy` directly from your computer.
+
+> **Important — CORS resets on every deploy (`FrontendUrl`):**
+> `template.yaml` sets API Gateway's CORS `AllowOrigin` from the `FrontendUrl` parameter. Any `sam deploy` (via GitHub Actions or locally) **resets manual CORS edits made in the AWS Console** back to `FrontendUrl`. Both the workflow and the sample config below set `FrontendUrl` to your Vercel URL, which blocks `http://localhost:5173` preflight requests. If you want local frontend testing to keep working after backend deploys, set `FrontendUrl` to `*` (in the workflow's `FRONTEND_URL` env var and/or `samconfig.toml`). `FrontendUrl` is only used for CORS in `template.yaml`.
+>
+> S3 bucket CORS is **not** managed by `template.yaml` (the bucket is pre-existing), so `sam deploy` never overwrites S3 CORS settings.
+
+---
+
+#### Method 1 — Deploy via GitHub Actions (push to git)
+
+**Workflow:** `.github/workflows/dev-backend.yml` (`Backend Deploy (release/dev)`)
+
+**Automatic trigger — both conditions must be true:**
+1. You push to the **`release/dev`** branch (pushing to `master` alone does **not** deploy the backend).
+2. The push modifies files in **`backend/**`** or **`.github/workflows/dev-backend.yml`** (`paths:` filter — pushing only `readme.md` or frontend files will not trigger a deploy).
+
+**Deploy your local backend changes via git:**
+
+```bash
+# Commit your backend changes
+git add backend/
+git commit -m "describe your backend change"
+
+# Push to release/dev so the GitHub Actions workflow runs:
+# If release/dev is behind your current branch with no extra commits, you can push directly without switching branches:
+git push origin HEAD:release/dev
+
+# Or push your branch and open/merge a Pull Request into release/dev on GitHub
+```
+
+**Manual trigger (no new commit required):**
+1. Go to GitHub → **Actions** tab → **Backend Deploy (release/dev)** in the left sidebar.
+2. Click **Run workflow** (top right) → choose branch **`release/dev`** → click **Run workflow**.
+
+The pipeline runs in the **`dev-backend`** GitHub Environment (which can require manual approval before applying), runs `sam validate` → `sam build` → `sam deploy`, and passes all stack parameters from environment variables defined in `.github/workflows/dev-backend.yml`. See [GitHub Actions (CI/CD)](#github-actions-cicd) below for required GitHub secrets.
+
+---
+
+#### Method 2 — Deploy locally from your computer (`sam deploy`)
+
+Deploy backend changes straight to AWS from your machine without pushing to GitHub.
 
 **Prerequisites:**
 
-- AWS CLI configured with credentials (`aws configure`)
-- SAM CLI installed (`brew install aws-sam-cli` or [download](https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/install-sam-cli.html))
-- Node.js 20.x
+- **AWS CLI** installed and configured (`aws configure`) with an IAM identity allowed to deploy CloudFormation, Lambda, API Gateway, IAM passes for the function roles, and S3.
+- **AWS SAM CLI** installed (`brew install aws-sam-cli` on macOS, `winget install Amazon.SAM-CLI` on Windows, or [official install guide](https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/install-sam-cli.html)). Restart your terminal after installing and verify with `sam --version`.
+- **Node.js 22.x** recommended (`template.yaml` uses `nodejs22.x` runtime and `BuildMethod: nodejs22.x` for the layer). Docker is **not** required for a standard `sam build` here (dependencies are pure JS), but is required if you pass `--use-container` or use `sam local`.
+- **An S3 staging bucket** in the same region to hold deployment artifacts (e.g. your existing SAM staging bucket).
+- **Pre-existing AWS resources** referenced by `template.yaml` (it does not create these):
+  - 7 IAM execution roles (one per Lambda function)
+  - SQS **FIFO** queue
+  - S3 intake bucket
+  - DynamoDB tables (`cv_summarizer_metadata` and `cv_summarizer_archived_logs`)
+  - Secrets Manager secret `cv-summarizer/api-keys` in `ap-southeast-1` (containing `AUTH_SECRET_ID`, `S3_BUCKET_NAME`, `SQS_QUEUE_URL`, `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`, `AI_API_KEYS`, SMTP/Resend keys, etc.)
 
-**Step 1 — Build:**
+**Step 1 — Create `backend/samconfig.toml` (required — not committed to git):**
+
+`samconfig.toml` is listed in `backend/.gitignore`, so **it does not exist on a fresh clone**. Without it, `sam deploy` will fail or prompt interactively because `template.yaml` has 10 required parameters with no defaults.
+
+Create a file at **`backend/samconfig.toml`** with the following template, and **replace every `<...>` placeholder** with your real values:
+
+```toml
+version = 0.1
+
+[default.build.parameters]
+region = "ap-southeast-1"
+
+[default.deploy.parameters]
+stack_name = "aws-serverless-cv-summarizer"
+region = "ap-southeast-1"
+s3_bucket = "<SAM_STAGING_BUCKET_NAME>" # S3 bucket for SAM build artifacts
+s3_prefix = "aws-serverless-cv-summarizer"
+capabilities = "CAPABILITY_IAM"
+confirm_changeset = false
+fail_on_empty_changeset = false
+parameter_overrides = [
+  "AuthRequestAuthorizerRoleArn=arn:aws:iam::<AWS_ACCOUNT_ID>:role/<AUTH_REQUEST_AUTHORIZER_ROLE_NAME>",
+  "GetS3PresignedUrlRoleArn=arn:aws:iam::<AWS_ACCOUNT_ID>:role/<GET_S3_PRESIGNED_URL_ROLE_NAME>",
+  "S3IntakeServiceRoleArn=arn:aws:iam::<AWS_ACCOUNT_ID>:role/<S3_INTAKE_SERVICE_ROLE_NAME>",
+  "S3QueueConsumerRoleArn=arn:aws:iam::<AWS_ACCOUNT_ID>:role/<S3_QUEUE_CONSUMER_ROLE_NAME>",
+  "DispatchEmailRoleArn=arn:aws:iam::<AWS_ACCOUNT_ID>:role/<DISPATCH_EMAIL_ROLE_NAME>",
+  "ArchiveJobRecordsRoleArn=arn:aws:iam::<AWS_ACCOUNT_ID>:role/<ARCHIVE_JOB_RECORDS_ROLE_NAME>",
+  "CleanupJobRecordsRoleArn=arn:aws:iam::<AWS_ACCOUNT_ID>:role/<CLEANUP_JOB_RECORDS_ROLE_NAME>",
+  "SqsQueueArn=arn:aws:sqs:ap-southeast-1:<AWS_ACCOUNT_ID>:<SQS_FIFO_QUEUE_NAME>",
+  "S3BucketName=<S3_INTAKE_BUCKET_NAME>",
+  "FrontendUrl=<FRONTEND_ORIGIN_OR_WILDCARD>" # e.g. https://your-app.vercel.app or * (use * for localhost CORS to survive deploys)
+]
+```
+
+**Parameter reference:**
+
+| Key / Parameter | Where to find your value |
+| --- | --- |
+| `stack_name` | CloudFormation stack name (default here: `aws-serverless-cv-summarizer`) |
+| `region` | AWS region (`ap-southeast-1` — Secrets Manager region is hardcoded to this) |
+| `s3_bucket` | An existing S3 bucket in that region for SAM deployment artifacts |
+| `*RoleArn` (7 parameters) | IAM execution role ARNs for each Lambda. To view values on an already-deployed stack: **CloudFormation → Stacks → your stack → Parameters** tab, or run:<br>`aws cloudformation describe-stacks --stack-name aws-serverless-cv-summarizer --region ap-southeast-1 --query "Stacks[0].Parameters" --output table` |
+| `SqsQueueArn` | ARN of your existing SQS FIFO queue (SQS Console → queue → ARN) |
+| `S3BucketName` | Name of your existing S3 intake bucket (e.g. `cv-summarizer-dev`) |
+| `FrontendUrl` | Frontend origin for CORS (e.g. `https://your-app.vercel.app`) or `*` for any origin |
+
+> **Alternative to manual file creation:** run `sam deploy --guided` in `backend/` once — SAM CLI asks for each parameter interactively and writes `backend/samconfig.toml` for you. Never commit `samconfig.toml` with your real values.
+
+**Step 2 — Build:**
 
 ```bash
 cd backend
 sam build
 ```
 
-This packages each Lambda function's source code and installs the shared layer's dependencies (from `layers/shared-dependency/nodejs/package.json`).
+This packages each Lambda function's source code and builds the shared layer's dependencies from `layers/shared-dependency/nodejs/package.json` into `.aws-sam/build/` (gitignored).
 
-**Step 2 — Deploy:**
+**Step 3 — Deploy:**
 
 ```bash
 sam deploy
 ```
 
-This uploads the artifacts to S3, then CloudFormation creates or updates all resources:
+Because `samconfig.toml` is present in `backend/`, parameters are passed automatically — no extra flags needed. (`sam deploy --confirm-changeset` lets you preview changes before applying.)
 
+This uploads artifacts to S3, then CloudFormation creates or updates:
 - 7 Lambda functions with the shared layer attached
-- API Gateway endpoints (`/authorizer`)
+- API Gateway endpoints (`/authorizer`, GET and POST) and its CORS configuration
 - SQS event source mapping for the queue consumer
 - EventBridge schedule for midnight archive
-- Lambda permissions for S3 invoke
+- Lambda permission allowing S3 to invoke the intake function
 
-**Configuration:**
+**One-time manual steps after first deploy (or when recreating resources):**
 
-All parameters are stored in `samconfig.toml`:
-
-| Parameter             | Description                                    |
-| --------------------- | ---------------------------------------------- |
-| `stack_name`          | `aws-serverless-cv-summarizer`                 |
-| `region`              | `ap-southeast-1`                               |
-| `parameter_overrides` | 7 IAM role ARNs, SQS queue ARN, S3 bucket name |
-
-Parameters are passed automatically from `samconfig.toml` — no need to specify them each time.
-
-**One-time manual step after first deploy:**
-
-After deployment, update the S3 bucket event notification in the AWS Console to trigger the new `cv-summarizer-s3-intake-service` function on file uploads.
+1. **S3 bucket notification:** `template.yaml` does not attach S3 event notifications to the bucket. In the AWS Console, go to your S3 intake bucket → **Properties → Event notifications** and configure `All object create events` (`s3:ObjectCreated:*`) to trigger `cv-summarizer-s3-intake-service`.
+2. **S3 CORS for browser uploads:** add your frontend origin(s) (e.g. your Vercel domain and `http://localhost:5173` for local testing) to the bucket's CORS `AllowedOrigins` — see [Running Locally](#running-locally-local-development).
 
 ### GitHub Actions (CI/CD)
 
-The backend is also deployed automatically via **GitHub Actions** when code is pushed to the `release/dev` branch.
+The backend is deployed via **GitHub Actions** (Method 1 in [Deployment](#deployment)) when backend code (`backend/**` or the workflow file) is pushed to `release/dev`, or manually via `workflow_dispatch`.
 
 **Workflow:** `.github/workflows/dev-backend.yml`
 
-On each push to `release/dev` (or manual `workflow_dispatch`), the pipeline:
+On each qualifying push to `release/dev` (or manual `workflow_dispatch`), the pipeline:
 
 1. Checks out the code and installs Node.js 20.x + the AWS SAM CLI
 2. Authenticates to AWS using credentials stored as GitHub secrets
